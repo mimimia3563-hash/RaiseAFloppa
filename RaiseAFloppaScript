@@ -1470,7 +1470,7 @@ do
 	end, GEM_DEFAULT, { icon = "💎", color = C.accent2 })
 
 	----------------------------------------------------------------
-	-- FISH FARM: teleports to the fishing spot and anchors HumanoidRootPart
+	-- FISH FARM: teleports to the fishing spot (again every minute), no freezing
 	----------------------------------------------------------------
 	local FISH_POSITION = Vector3.new(-36, 69, 72)
 	local fishing = false
@@ -1481,8 +1481,8 @@ do
 		if not root then
 			return false
 		end
+		root.Anchored = false -- never freeze you (it breaks the tool)
 		root.CFrame = CFrame.new(FISH_POSITION)
-		root.Anchored = true -- frozen in place, you can't move
 		return true
 	end
 
@@ -1651,12 +1651,34 @@ do
 		end)
 	end
 
+	-- Teleports you back to the fishing spot once every minute
+	local TELEPORT_EVERY = 60
+	local tpLoopId = 0
+
+	local function startTeleportLoop()
+		tpLoopId += 1
+		local myId = tpLoopId
+		task.spawn(function()
+			while fishing and tpLoopId == myId do
+				local waited = 0
+				while waited < TELEPORT_EVERY and fishing and tpLoopId == myId do
+					task.wait(0.5) -- small steps so switching it off stops it right away
+					waited += 0.5
+				end
+				if fishing and tpLoopId == myId then
+					applyFishSpot()
+				end
+			end
+		end)
+	end
+
 	local function startFishFarm()
 		fishing = true
 		local ok = applyFishSpot()
 		if ok then
 			startRodLoop()
 			startCastLoop()
+			startTeleportLoop()
 			if not findRod() then
 				toast("Golden Fishing Rod not found in backpack", C.danger)
 			end
@@ -1668,10 +1690,11 @@ do
 		fishing = false
 		rodLoopId += 1 -- stops the auto-equip loop
 		castLoopId += 1 -- stops the auto-fishing loop
+		tpLoopId += 1 -- stops the every-minute teleport
 		watchSound(nil)
 		local char = player.Character
 		if char then
-			-- unfreeze everything so you can definitely move again
+			-- make sure nothing is left anchored from an older version
 			local root = char:FindFirstChild("HumanoidRootPart")
 			if root then
 				root.Anchored = false
@@ -1679,7 +1702,7 @@ do
 		end
 	end
 
-	-- if you respawn while it's on, go back to the spot and freeze again
+	-- if you respawn while it's on, go back to the spot
 	player.CharacterAdded:Connect(function(char)
 		if not fishing then
 			return
@@ -1698,7 +1721,7 @@ do
 	fishToggle = toggle(page, "Fish Farm", function(on)
 		if on then
 			if startFishFarm() then
-				toast("Fish farm enabled - you're frozen", C.good)
+				toast("Fish farm enabled", C.good)
 				if closePanel then
 					closePanel() -- keeps the panel out of the way of the screen-center click
 				end
@@ -1709,9 +1732,9 @@ do
 			end
 		else
 			stopFishFarm()
-			toast("Fish farm disabled - you can move", C.sub)
+			toast("Fish farm disabled", C.sub)
 		end
-	end, "Fishing spot, frozen, rod equipped, auto cast and reel", { icon = "🎣", color = C.accent })
+	end, "Teleports every minute, rod equipped, auto cast and reel", { icon = "🎣", color = C.accent })
 end
 
 selectTab("Movement")
