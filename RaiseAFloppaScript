@@ -9,6 +9,7 @@
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
@@ -257,9 +258,15 @@ new("Frame", {
 ----------------------------------------------------------------------
 local uiScale = new("UIScale", { Parent = main })
 local camera = workspace.CurrentCamera
+while not camera do
+	task.wait()
+	camera = workspace.CurrentCamera
+end
 local baseScale = 1
 local userMoved = false
 local clampToScreen -- defined in the dragging section
+local closePanel -- assigned in the open/close section
+local isPanelOpen -- assigned in the open/close section
 
 local function recenter()
 	main.Position = UDim2.new(0.5, 0, 0.5, -(FULL_SIZE.Y.Offset * baseScale) / 2)
@@ -987,18 +994,334 @@ local function toggle(page, title, callback, subtitle, opts)
 end
 
 ----------------------------------------------------------------------
--- MOVEMENT TAB (UI only for now)
+-- MOVEMENT TAB
 ----------------------------------------------------------------------
 do
 	local page = createPage("Movement", "🏃", "Tweak how your character moves", 1)
 
+	local desiredSpeed = nil
+	local desiredJump = nil
+	local flySpeed = 60
+	local flying = false
+	local flyToggle -- assigned below
+
+	local function getHumanoid()
+		local char = player.Character
+		return char and char:FindFirstChildOfClass("Humanoid")
+	end
+
+	local function getRoot()
+		local char = player.Character
+		return char and char:FindFirstChild("HumanoidRootPart")
+	end
+
+	----------------------------------------------------------------
+	-- SPEED + JUMP (re-applied after respawn, and if the game resets them)
+	----------------------------------------------------------------
+	local function applyStats()
+		local hum = getHumanoid()
+		if not hum then
+			return
+		end
+		if desiredSpeed and hum.WalkSpeed ~= desiredSpeed then
+			hum.WalkSpeed = desiredSpeed
+		end
+		if desiredJump then
+			hum.UseJumpPower = true
+			if hum.JumpPower ~= desiredJump then
+				hum.JumpPower = desiredJump
+			end
+		end
+	end
+
+	task.spawn(function()
+		while true do
+			applyStats()
+			task.wait(0.25)
+		end
+	end)
+
+	----------------------------------------------------------------
+	-- NOCLIP
+	----------------------------------------------------------------
+	local noclipConn
+
+	local function setNoclip(on)
+		if noclipConn then
+			noclipConn:Disconnect()
+			noclipConn = nil
+		end
+
+		if on then
+			noclipConn = RunService.Stepped:Connect(function()
+				local char = player.Character
+				if not char then
+					return
+				end
+				for _, part in ipairs(char:GetDescendants()) do
+					if part:IsA("BasePart") and part.CanCollide then
+						part.CanCollide = false
+					end
+				end
+			end)
+		else
+			local char = player.Character
+			if char then -- give the main body parts their collision back
+				for _, name in ipairs({ "HumanoidRootPart", "Torso", "UpperTorso", "LowerTorso", "Head" }) do
+					local part = char:FindFirstChild(name)
+					if part and part:IsA("BasePart") then
+						part.CanCollide = true
+					end
+				end
+			end
+		end
+	end
+
+	----------------------------------------------------------------
+	-- FLY (WASD / thumbstick to move, Space+E up, Shift+Q down, on-screen UP/DOWN on phones)
+	----------------------------------------------------------------
+	local flyConn, flyVel, flyAlign, flyAtt
+	local upHeld, downHeld = false, false
+	local controls
+
+	local flyControls = new("Frame", {
+		Name = "FlyControls",
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -20, 0.5, 0),
+		Size = UDim2.fromOffset(62, 134),
+		BackgroundTransparency = 1,
+		Visible = false,
+		Parent = gui,
+	}, {
+		new("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }),
+	})
+
+	local function holdButton(text, order, setHeld)
+		local b = new("TextButton", {
+			Size = UDim2.fromOffset(62, 62),
+			BackgroundColor3 = C.bg1,
+			Text = text,
+			Font = FONT_BOLD,
+			TextSize = 13,
+			TextColor3 = C.text,
+			AutoButtonColor = false,
+			LayoutOrder = order,
+			Parent = flyControls,
+		}, {
+			corner(31),
+			new("UIStroke", {
+				Color = Color3.new(1, 1, 1),
+				Thickness = 2,
+				ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+			}, { gradient(C.accent, C.accent2, 45) }),
+		})
+		b.InputBegan:Connect(function(input)
+			if isPress(input) then
+				setHeld(true)
+				tween(b, { BackgroundColor3 = C.accent }, 0.08)
+			end
+		end)
+		b.InputEnded:Connect(function(input)
+			if isPress(input) then
+				setHeld(false)
+				tween(b, { BackgroundColor3 = C.bg1 }, 0.12)
+			end
+		end)
+	end
+
+	holdButton("UP", 1, function(v) upHeld = v end)
+	holdButton("DOWN", 2, function(v) downHeld = v end)
+
+	local function getMoveVector()
+		if not controls then
+			local scripts = player:FindFirstChild("PlayerScripts")
+			local module = scripts and scripts:FindFirstChild("PlayerModule")
+			if module then
+				local ok, result = pcall(function()
+					return require(module):GetControls()
+				end)
+				if ok then
+					controls = result
+				end
+			end
+		end
+		if controls then
+			local ok, v = pcall(function()
+				return controls:GetMoveVector()
+			end)
+			if ok and v then
+				return v
+			end
+		end
+		return Vector3.zero
+	end
+
+	local function flyStep()
+		if not (flyVel and flyAlign) then
+			return
+		end
+
+		local cam = workspace.CurrentCamera
+		if not cam then
+			return
+		end
+		local mv = getMoveVector()
+		local dir = cam.CFrame:VectorToWorldSpace(Vector3.new(mv.X, 0, mv.Z))
+
+		local vertical = 0
+		if UserInputService:GetFocusedTextBox() == nil then
+			if upHeld or UserInputService:IsKeyDown(Enum.KeyCode.Space) or UserInputService:IsKeyDown(Enum.KeyCode.E) then
+				vertical += 1
+			end
+			if downHeld or UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.Q) then
+				vertical -= 1
+			end
+		else
+			if upHeld then
+				vertical += 1
+			end
+			if downHeld then
+				vertical -= 1
+			end
+		end
+
+		flyVel.VectorVelocity = dir * flySpeed + Vector3.new(0, vertical * flySpeed, 0)
+
+		local look = cam.CFrame.LookVector
+		local flat = Vector3.new(look.X, 0, look.Z)
+		if flat.Magnitude > 0.01 then
+			flyAlign.CFrame = CFrame.lookAt(Vector3.zero, flat.Unit)
+		end
+	end
+
+	local function stopFly()
+		flying = false
+		upHeld, downHeld = false, false
+		flyControls.Visible = false
+
+		if flyConn then
+			flyConn:Disconnect()
+			flyConn = nil
+		end
+		for _, obj in ipairs({ flyVel, flyAlign, flyAtt }) do
+			obj:Destroy()
+		end
+		flyVel, flyAlign, flyAtt = nil, nil, nil
+
+		local hum = getHumanoid()
+		if hum then
+			hum.PlatformStand = false
+			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end
+	end
+
+	local function startFly()
+		local root, hum = getRoot(), getHumanoid()
+		if not (root and hum) then
+			return false
+		end
+		if flying then
+			stopFly()
+		end
+		flying = true
+
+		flyAtt = Instance.new("Attachment")
+		flyAtt.Name = "AdminFlyAttachment"
+		flyAtt.Parent = root
+
+		flyVel = Instance.new("LinearVelocity")
+		flyVel.Attachment0 = flyAtt
+		flyVel.MaxForce = math.huge
+		flyVel.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+		flyVel.RelativeTo = Enum.ActuatorRelativeTo.World
+		flyVel.VectorVelocity = Vector3.zero
+		flyVel.Parent = root
+
+		flyAlign = Instance.new("AlignOrientation")
+		flyAlign.Mode = Enum.OrientationAlignmentMode.OneAttachment
+		flyAlign.Attachment0 = flyAtt
+		flyAlign.MaxTorque = math.huge
+		flyAlign.Responsiveness = 40
+		flyAlign.CFrame = root.CFrame.Rotation
+		flyAlign.Parent = root
+
+		hum.PlatformStand = true
+		flyConn = RunService.RenderStepped:Connect(flyStep)
+		flyControls.Visible = UserInputService.TouchEnabled
+		return true
+	end
+
+	-- respawn: fly can't survive a new character, so switch it off cleanly
+	player.CharacterAdded:Connect(function()
+		if flying then
+			stopFly()
+			if flyToggle then
+				flyToggle.Set(false)
+			end
+		end
+	end)
+
+	----------------------------------------------------------------
+	-- UI
+	----------------------------------------------------------------
+	local function readNumber(text, min, max)
+		local n = tonumber(text)
+		if not n then
+			toast("Enter a number first", C.danger)
+			return nil
+		end
+		return math.clamp(n, min, max)
+	end
+
 	section(page, "Stats")
-	inputRow(page, "Speed", "Walk speed (default 16)", "16", "Set", nil, { icon = "💨", default = "16" })
-	inputRow(page, "Jump", "Jump power (default 50)", "50", "Set", nil, { icon = "🦘", default = "50" })
+
+	inputRow(page, "Speed", "Walk speed (default 16)", "16", "Set", function(text)
+		local n = readNumber(text, 0, 500)
+		if n then
+			desiredSpeed = n
+			applyStats()
+			toast("Speed set to " .. n, C.good)
+		end
+	end, { icon = "💨", default = "16" })
+
+	inputRow(page, "Jump", "Jump power (default 50)", "50", "Set", function(text)
+		local n = readNumber(text, 0, 500)
+		if n then
+			desiredJump = n
+			applyStats()
+			toast("Jump set to " .. n, C.good)
+		end
+	end, { icon = "🦘", default = "50" })
+
+	inputRow(page, "Fly Speed", "How fast you fly (default 60)", "60", "Set", function(text)
+		local n = readNumber(text, 1, 500)
+		if n then
+			flySpeed = n
+			toast("Fly speed set to " .. n, C.good)
+		end
+	end, { icon = "🛩️", default = "60" })
 
 	section(page, "Abilities")
-	toggle(page, "Noclip", nil, "Walk through walls", { icon = "👻" })
-	toggle(page, "Fly", nil, "Soar through the air", { icon = "🚀" })
+
+	toggle(page, "Noclip", function(on)
+		setNoclip(on)
+		toast("Noclip " .. (on and "enabled" or "disabled"), on and C.good or C.sub)
+	end, "Walk through walls", { icon = "👻" })
+
+	local flyHint = UserInputService.KeyboardEnabled and "Space / E up  •  Shift / Q down" or "Use the UP / DOWN buttons"
+	flyToggle = toggle(page, "Fly", function(on)
+		if on then
+			if startFly() then
+				toast("Fly enabled", C.good)
+			else
+				flyToggle.Set(false)
+				toast("Character not loaded", C.danger)
+			end
+		else
+			stopFly()
+			toast("Fly disabled", C.sub)
+		end
+	end, flyHint, { icon = "🚀" })
 end
 
 ----------------------------------------------------------------------
@@ -1024,7 +1347,7 @@ end
 -- FARM TAB
 ----------------------------------------------------------------------
 do
-	local page = createPage("Farm", "🌾", "Auto collect seeds and gems", 3)
+	local page = createPage("Farm", "🌾", "Auto collect seeds, gems and fish", 3)
 
 	local TELEPORT_DELAY = 0.25 -- seconds between each target (raise it if some don't register)
 	local GEM_NAMES = { Emerald = true, Ruby = true, Sapphire = true, Diamond = true }
@@ -1145,6 +1468,250 @@ do
 			toast("Gem farm disabled", C.sub)
 		end
 	end, GEM_DEFAULT, { icon = "💎", color = C.accent2 })
+
+	----------------------------------------------------------------
+	-- FISH FARM: teleports to the fishing spot and anchors HumanoidRootPart
+	----------------------------------------------------------------
+	local FISH_POSITION = Vector3.new(-36, 69, 72)
+	local fishing = false
+	local fishToggle
+
+	local function applyFishSpot()
+		local root = getRoot()
+		if not root then
+			return false
+		end
+		root.CFrame = CFrame.new(FISH_POSITION)
+		root.Anchored = true -- frozen in place, you can't move
+		return true
+	end
+
+	-- Keeps the Golden Fishing Rod equipped while Fish Farm is on
+	local ROD_NAME = "Golden Fishing Rod"
+	local rodLoopId = 0
+
+	local function findRod()
+		local char = player.Character
+		local backpack = player:FindFirstChildOfClass("Backpack")
+		local inChar = char and char:FindFirstChild(ROD_NAME)
+		if inChar and inChar:IsA("Tool") then
+			return inChar, true
+		end
+		local inPack = backpack and backpack:FindFirstChild(ROD_NAME)
+		if inPack and inPack:IsA("Tool") then
+			return inPack, false
+		end
+		return nil, false
+	end
+
+	local function equipRod()
+		local char = player.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then
+			return
+		end
+		local rod, equipped = findRod()
+		if rod and not equipped then
+			hum:EquipTool(rod)
+		end
+	end
+
+	local function startRodLoop()
+		rodLoopId += 1
+		local myId = rodLoopId
+		task.spawn(function()
+			while fishing and rodLoopId == myId do
+				equipRod() -- if you unequip it, it goes right back on
+				task.wait(0.1)
+			end
+		end)
+	end
+
+	----------------------------------------------------------------
+	-- AUTO FISHING: click to cast -> wait for "Notify" -> click 0.5s later (reel)
+	-- -> click again 2s later (cast) -> repeat. No bite for 15s = click again.
+	----------------------------------------------------------------
+	local CLICK_TIMEOUT = 15
+	local castLoopId = 0
+	local useScreenClick = true
+	local reportedMethod = false
+
+	local notifyCount = 0
+	local lastNotifyAt = 0
+	local watchedSound = nil
+	local watchConns = {}
+
+	local function bumpNotify()
+		local now = os.clock()
+		if now - lastNotifyAt < 0.25 then
+			return -- Played + Playing can both fire for the same sound
+		end
+		lastNotifyAt = now
+		notifyCount += 1
+	end
+
+	local function watchSound(sound)
+		if watchedSound == sound then
+			return
+		end
+		for _, c in ipairs(watchConns) do
+			c:Disconnect()
+		end
+		table.clear(watchConns)
+		watchedSound = sound
+		if sound then
+			table.insert(watchConns, sound.Played:Connect(bumpNotify))
+			table.insert(watchConns, sound:GetPropertyChangedSignal("Playing"):Connect(function()
+				if sound.Playing then
+					bumpNotify()
+				end
+			end))
+		end
+	end
+
+	local function doClick()
+		local method
+
+		-- Try a real click in the middle of the screen first (skipped while the panel
+		-- is open, so it can't click your own buttons)
+		if useScreenClick and not (isPanelOpen and isPanelOpen()) then
+			local cam = workspace.CurrentCamera
+			local view = cam and cam.ViewportSize or Vector2.new(800, 600)
+			local ok = pcall(function()
+				local vim = game:GetService("VirtualInputManager")
+				vim:SendMouseButtonEvent(view.X / 2, view.Y / 2, 0, true, game, 0)
+				task.wait(0.04)
+				vim:SendMouseButtonEvent(view.X / 2, view.Y / 2, 0, false, game, 0)
+			end)
+			if ok then
+				method = "screen click"
+			else
+				useScreenClick = false -- not allowed in normal scripts, don't keep trying
+			end
+		end
+
+		-- Fallback: the rod's own click (no screen touching)
+		if not method then
+			local rod, equipped = findRod()
+			if rod and equipped then
+				rod:Activate()
+			end
+			method = "tool activate"
+		end
+
+		if not reportedMethod then
+			reportedMethod = true
+			print("[FishFarm] click method: " .. method)
+			toast("Click method: " .. method, C.accent)
+		end
+	end
+
+	local function startCastLoop()
+		castLoopId += 1
+		local myId = castLoopId
+		local function alive()
+			return fishing and castLoopId == myId
+		end
+
+		task.spawn(function()
+			while alive() do
+				local rod, equipped = findRod()
+				if not (rod and equipped) then
+					task.wait(0.2) -- wait until the rod is equipped
+				else
+					local sound = rod:FindFirstChild("Notify", true)
+					watchSound(sound and sound:IsA("Sound") and sound or nil)
+
+					local snapshot = notifyCount
+					doClick() -- cast
+
+					local startedAt = os.clock()
+					local gotBite = false
+					while alive() do
+						if notifyCount > snapshot then
+							gotBite = true
+							break
+						end
+						if os.clock() - startedAt >= CLICK_TIMEOUT then
+							doClick() -- no bite for 15s: click again to recast
+							startedAt = os.clock()
+						end
+						task.wait(0.05)
+					end
+
+					if gotBite and alive() then
+						task.wait(0.5)
+						if alive() then
+							doClick() -- reel in
+						end
+						task.wait(2) -- then the loop casts again
+					end
+				end
+			end
+		end)
+	end
+
+	local function startFishFarm()
+		fishing = true
+		local ok = applyFishSpot()
+		if ok then
+			startRodLoop()
+			startCastLoop()
+			if not findRod() then
+				toast("Golden Fishing Rod not found in backpack", C.danger)
+			end
+		end
+		return ok
+	end
+
+	local function stopFishFarm()
+		fishing = false
+		rodLoopId += 1 -- stops the auto-equip loop
+		castLoopId += 1 -- stops the auto-fishing loop
+		watchSound(nil)
+		local char = player.Character
+		if char then
+			-- unfreeze everything so you can definitely move again
+			local root = char:FindFirstChild("HumanoidRootPart")
+			if root then
+				root.Anchored = false
+			end
+		end
+	end
+
+	-- if you respawn while it's on, go back to the spot and freeze again
+	player.CharacterAdded:Connect(function(char)
+		if not fishing then
+			return
+		end
+		local root = char:WaitForChild("HumanoidRootPart", 10)
+		if root and fishing then
+			task.wait(0.3)
+			if fishing then -- check again: you may have switched it off while waiting
+				applyFishSpot()
+			end
+		end
+	end)
+
+	section(page, "Fishing")
+
+	fishToggle = toggle(page, "Fish Farm", function(on)
+		if on then
+			if startFishFarm() then
+				toast("Fish farm enabled - you're frozen", C.good)
+				if closePanel then
+					closePanel() -- keeps the panel out of the way of the screen-center click
+				end
+			else
+				fishing = false
+				fishToggle.Set(false)
+				toast("Character not loaded", C.danger)
+			end
+		else
+			stopFishFarm()
+			toast("Fish farm disabled - you can move", C.sub)
+		end
+	end, "Fishing spot, frozen, rod equipped, auto cast and reel", { icon = "🎣", color = C.accent })
 end
 
 selectTab("Movement")
@@ -1213,6 +1780,13 @@ local function setPanelOpen(open)
 		openButton.Visible = true
 		tween(openScale, { Scale = 1 }, 0.3, Enum.EasingStyle.Back)
 	end
+end
+
+closePanel = function()
+	setPanelOpen(false)
+end
+isPanelOpen = function()
+	return isOpen
 end
 
 -- clicking (without dragging) the image button opens the panel; it can be dragged too
