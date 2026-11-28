@@ -1472,7 +1472,7 @@ do
 	----------------------------------------------------------------
 	-- FISH FARM: teleports to the fishing spot (again every minute), no freezing
 	----------------------------------------------------------------
-	local FISH_POSITION = Vector3.new(-36, 69, 72)
+	local FISH_POSITION = Vector3.new(-27, 69, 27)
 	local fishing = false
 	local fishToggle
 
