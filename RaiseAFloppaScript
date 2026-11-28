@@ -1489,6 +1489,7 @@ do
 	-- Keeps the Golden Fishing Rod equipped while Fish Farm is on
 	local ROD_NAME = "Golden Fishing Rod"
 	local rodLoopId = 0
+	local resetting = false -- true while the watchdog is resetting fishing
 
 	local function findRod()
 		local char = player.Character
@@ -1521,7 +1522,9 @@ do
 		local myId = rodLoopId
 		task.spawn(function()
 			while fishing and rodLoopId == myId do
-				equipRod() -- if you unequip it, it goes right back on
+				if not resetting then
+					equipRod() -- if you unequip it, it goes right back on
+				end
 				task.wait(0.1)
 			end
 		end)
@@ -1651,6 +1654,76 @@ do
 		end)
 	end
 
+	----------------------------------------------------------------
+	-- WATCHDOG: every cycle should add a new item to your backpack.
+	-- If nothing new shows up for 30s, unequip the rod, equip it again
+	-- and restart the fishing loop (a reset, so it never gets stuck).
+	----------------------------------------------------------------
+	local NO_ITEM_TIMEOUT = 30
+	local watchdogId = 0
+	local lastProgress = os.clock()
+	local backpackConn
+
+	local function hookBackpack()
+		if backpackConn then
+			backpackConn:Disconnect()
+			backpackConn = nil
+		end
+		local backpack = player:FindFirstChildOfClass("Backpack")
+		if backpack then
+			backpackConn = backpack.ChildAdded:Connect(function(child)
+				if child.Name ~= ROD_NAME then -- the rod moving in/out doesn't count
+					lastProgress = os.clock()
+				end
+			end)
+		end
+	end
+
+	hookBackpack()
+	player.ChildAdded:Connect(function(child)
+		if child:IsA("Backpack") then -- you get a new backpack every respawn
+			hookBackpack()
+		end
+	end)
+
+	local function resetFishing(myId)
+		resetting = true
+		castLoopId += 1 -- stop the current fishing loop
+		watchSound(nil)
+
+		local char = player.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hum:UnequipTools()
+		end
+
+		task.wait(1)
+		resetting = false
+
+		if fishing and watchdogId == myId then
+			equipRod()
+			startCastLoop() -- brand new loop
+			lastProgress = os.clock()
+			print("[FishFarm] no new item for " .. NO_ITEM_TIMEOUT .. "s, fishing was reset")
+			toast("Fishing reset (no new item for " .. NO_ITEM_TIMEOUT .. "s)", C.accent)
+		end
+	end
+
+	local function startWatchdog()
+		watchdogId += 1
+		local myId = watchdogId
+		lastProgress = os.clock()
+
+		task.spawn(function()
+			while fishing and watchdogId == myId do
+				task.wait(1)
+				if fishing and watchdogId == myId and os.clock() - lastProgress >= NO_ITEM_TIMEOUT then
+					resetFishing(myId)
+				end
+			end
+		end)
+	end
+
 	-- Teleports you back to the fishing spot once every minute
 	local TELEPORT_EVERY = 60
 	local tpLoopId = 0
@@ -1679,6 +1752,7 @@ do
 			startRodLoop()
 			startCastLoop()
 			startTeleportLoop()
+			startWatchdog()
 			if not findRod() then
 				toast("Golden Fishing Rod not found in backpack", C.danger)
 			end
@@ -1691,6 +1765,8 @@ do
 		rodLoopId += 1 -- stops the auto-equip loop
 		castLoopId += 1 -- stops the auto-fishing loop
 		tpLoopId += 1 -- stops the every-minute teleport
+		watchdogId += 1 -- stops the backpack watchdog
+		resetting = false
 		watchSound(nil)
 		local char = player.Character
 		if char then
@@ -1734,7 +1810,7 @@ do
 			stopFishFarm()
 			toast("Fish farm disabled", C.sub)
 		end
-	end, "Teleports every minute, rod equipped, auto cast and reel", { icon = "🎣", color = C.accent })
+	end, "Teleports every minute, auto cast and reel, resets if stuck", { icon = "🎣", color = C.accent })
 end
 
 selectTab("Movement")
